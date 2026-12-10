@@ -1,0 +1,12 @@
+<h1>Widgets</h1>
+
+<% if @records.empty? %>
+  <p>No widgets yet.</p>
+<% else %>
+  <ul>
+    <% @records.each do |record| %>
+      <%# link_to keeps the locale prefix (locale_kit), a raw <a href> would 302 every click -%>
+      <li><%== link_to(h(record.name), "/widgets/#{record.id}") %></li>
+    <% end %>
+  </ul>
+<% end %>

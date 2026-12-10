@@ -1,0 +1,71 @@
+# frozen_string_literal: true
+
+require 'spec_helper'
+
+# The scaffold POSTs these from client JS with a data-csrf token, so an app subclass skips the global
+# check_csrf!, rodauth.require_authentication inside the push branch still fires
+RSpec.describe 'web push routes' do
+  let(:app) do
+    Class.new(Example) do
+      route do |r|
+        r.on 'account' do
+          r.rodauth
+          r.pass
+        end
+        r.hash_branches
+      end
+    end.freeze.app
+  end
+
+  let(:endpoint) { "https://push.example.com/#{SecureRandom.hex(8)}" }
+  let(:sub) do
+    { 'endpoint' => endpoint, 'p256dh' => SecureRandom.base64(65), 'auth' => SecureRandom.base64(16) }
+  end
+
+  it 'requires authentication' do
+    post '/push/subscribe', sub
+    expect(last_response.status).not_to eq(204)
+  end
+
+  it 'stores a subscription (204) and upserts on the same endpoint' do
+    account = sign_up_and_log_in
+    post '/push/subscribe', sub
+    expect(last_response.status).to eq(204)
+    expect(PushSubscription.where(account_id: account.id, endpoint: endpoint).count).to eq(1)
+
+    post '/push/subscribe', sub.merge('p256dh' => 'refreshed')
+    expect(PushSubscription.where(endpoint: endpoint).count).to eq(1)
+    expect(PushSubscription.first(endpoint: endpoint).p256dh).to eq('refreshed')
+  end
+
+  # The daemon POSTs server-side to the stored endpoint, so only https on the
+  # default port at a non-IP public hostname is accepted
+  %w[
+    http://localhost:2019/stop
+    https://push.example.com:8443/x
+    https://169.254.169.254/latest/meta-data
+    https://[::1]/x
+    https://localhost/x
+  ].each do |bad|
+    it "rejects the SSRF endpoint #{bad} (422)" do
+      sign_up_and_log_in
+      post '/push/subscribe', sub.merge('endpoint' => bad)
+      expect(last_response.status).to eq(422)
+    end
+  end
+
+  it 'rejects a subscription missing required fields (422)' do
+    sign_up_and_log_in
+    post '/push/subscribe', sub.merge('endpoint' => '')
+    expect(last_response.status).to eq(422)
+  end
+
+  it 'unsubscribes (204) and deletes the row' do
+    account = sign_up_and_log_in
+    PushSubscription.create(account_id: account.id, endpoint: endpoint,
+                            p256dh: sub['p256dh'], auth_key: sub['auth'])
+    post '/push/unsubscribe', 'endpoint' => endpoint
+    expect(last_response.status).to eq(204)
+    expect(PushSubscription.where(endpoint: endpoint).count).to eq(0)
+  end
+end

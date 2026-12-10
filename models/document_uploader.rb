@@ -1,0 +1,39 @@
+# frozen_string_literal: true
+
+require 'image_processing/vips'
+
+class DocumentUploader < Shrine
+  # The no-JS path posts raw files to the form and never passes the
+  # endpoint's cap, so the validator reuses file_upload_max_size.
+  # Add a MIME allowlist here before taking arbitrary uploads
+  Attacher.validate do
+    validate_max_size Settings.for_system('file_upload_max_size').to_i
+  end
+
+  # Non-image uploads fail Vips, keep only the thumb that exists
+  Attacher.derivatives do |original|
+    { thumb: ImageProcessing::Vips.source(original).resize_to_limit!(300, 300) }
+  rescue ::Vips::Error
+    {}
+  end
+
+  # The cached-file JSON replays through the form, so every metadata key is
+  # client data at assign time. restore_cached_data re-derives size and
+  # mime_type from the bytes, the rest is whitelisted and relative_path
+  # re-passes the endpoint's check
+  METADATA_KEYS = %w[filename size mime_type relative_path].freeze
+
+  class Attacher
+    def assign(value, **options)
+      super.tap do
+        next unless file
+
+        metadata = file.metadata
+        metadata.keep_if { |key, _| METADATA_KEYS.include?(key) }
+        if (path = metadata['relative_path']) && !UploadServing.safe_relative_path?(path.to_s)
+          metadata.delete('relative_path')
+        end
+      end
+    end
+  end
+end

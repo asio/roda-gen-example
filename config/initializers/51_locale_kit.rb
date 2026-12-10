@@ -1,0 +1,34 @@
+# frozen_string_literal: true
+
+LocaleKit.configure do |c|
+  c.available_locales = I18n.available_locales
+  c.default_locale    = I18n.default_locale
+  c.cookie_name       = '_example.locale'
+  c.cookie_max_age    = 60 * 60 * 24 * 365
+  # A locale 302 on /service-worker.js fails service-worker registration and breaks Web Push.
+  # Rodauth is NOT excluded on purpose, /en/login keeps the locale for hreflang
+  c.excluded_paths = Example::SessionlessPaths::DEFAULT_PREFIXES +
+                     Example::SessionlessPaths::EXACT +
+                     %w[/consent /consent/withdraw /push]
+
+  # Explicit, not the gem default: nothing above renders locale-dependent
+  # output, and detection would run user_locale_resolver (a DB read) on
+  # every asset request a dev server serves itself
+  c.detect_on_excluded_paths = false
+
+  # Runs on every request, so session-only, no DB. Returning env lets user_locale_resolver
+  # share CurrentAccountHelper's memo
+  c.current_user_resolver do |env|
+    s = env['rack.session']
+    s && (s['account_id'] || s[:account_id]) ? env : nil
+  end
+  c.user_locale_resolver do |env|
+    CurrentAccountHelper.lookup(env)&.profile&.language
+  end
+
+  c.logger = Example.logger
+end
+
+class Example
+  plugin :locale_kit
+end

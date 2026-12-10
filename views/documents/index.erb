@@ -1,0 +1,19 @@
+<%# Drop zone inside the form, a failed submit replays cached uploads from the hidden fields -%>
+<form method="post" action="/documents" enctype="multipart/form-data" class="space-y-4">
+  <%== csrf_tag('/documents') %>
+  <% Array(@pending).each do |record| %>
+    <input type="hidden" name="files[]" value="<%= record.cached_file_data %>">
+  <% end %>
+  <%== render('./_upload_zone', locals: { url: '/documents/cache' }) %>
+  <button type="submit" class="btn btn-primary">Save</button>
+</form>
+
+<ul class="mt-6 space-y-1">
+  <% @documents.each do |record| %>
+    <li>
+      <%# link_to and localized_url keep the locale prefix, raw paths would 302 per click and per thumb -%>
+      <%== link_to(h(record.file.metadata['relative_path'] || record.file.original_filename), "/documents/#{record.id}") %>
+      <% if record.file(:thumb) %><img src="<%= localized_url("/documents/#{record.id}/thumb") %>" alt="" class="inline h-8"><% end %>
+    </li>
+  <% end %>
+</ul>

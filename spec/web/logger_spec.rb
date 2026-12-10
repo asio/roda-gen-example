@@ -1,0 +1,95 @@
+# frozen_string_literal: true
+
+require 'spec_helper'
+
+RSpec.describe 'request log parameter filtering' do
+  describe 'Example::SENSITIVE_PARAMS constant' do
+    it 'covers every sensitive param the enabled Rodauth features touch' do
+      # Fails when someone trims the list, check the active features in 57_rodauth.rb
+      expect(Example::SENSITIVE_PARAMS).to include(
+        'password', 'password_confirmation', 'password-confirm', 'new-password',
+        'otp', 'otp_secret', 'otp_raw_secret',
+        'recovery-code', 'key', '_csrf',
+        'login', 'personal_identity_number', 'mobile_number',
+        'webauthn_setup', 'webauthn_auth',
+        'webauthn_setup_challenge', 'webauthn_setup_challenge_hmac',
+        'webauthn_auth_challenge', 'webauthn_auth_challenge_hmac'
+      )
+    end
+  end
+
+  describe FilteredLogger do
+    let(:buffer) { StringIO.new }
+    let(:logger) { described_class.new(Logger.new(buffer), Example::SENSITIVE_PARAMS) }
+
+    it 'masks sensitive top-level keys + leaves the rest visible' do
+      logger.info(password: 'super-secret', otp_secret: 'TOTPSEED', other: 'visible')
+      out = buffer.string
+      expect(out).to     include('<FILTERED>')
+      expect(out).to     include('visible')
+      expect(out).not_to include('super-secret')
+      expect(out).not_to include('TOTPSEED')
+    end
+
+    it 'masks the PII atoms that ride in auth and profile params' do
+      logger.info(login: 'alice@example.test', personal_identity_number: '198001019876',
+                  mobile_number: '+46701234567')
+      out = buffer.string
+      expect(out).not_to include('alice@example.test')
+      expect(out).not_to include('198001019876')
+      expect(out).not_to include('+46701234567')
+    end
+
+    it 'recurses into nested hashes' do
+      logger.info(creds: { password: 'nested-secret', user: 'alice' })
+      out = buffer.string
+      expect(out).to     include('<FILTERED>')
+      expect(out).to     include('alice')
+      expect(out).not_to include('nested-secret')
+    end
+
+    it 'recurses into arrays of hashes' do
+      logger.info([{ password: 'a' }, { password: 'b', email: 'c@d' }])
+      out = buffer.string
+      expect(out).not_to include("'a'")
+      expect(out).not_to include("'b'")
+      expect(out).to     include('c@d')
+    end
+
+    it 'filters the result of a block-form call (logger.info { … })' do
+      logger.info { { password: 'block-secret', other: 'block-visible' } }
+      out = buffer.string
+      expect(out).to     include('<FILTERED>')
+      expect(out).to     include('block-visible')
+      expect(out).not_to include('block-secret')
+    end
+
+    it 'delegates non-LEVEL methods (level=, level) via method_missing' do
+      logger.level = Logger::WARN
+      expect(logger.level).to eq(Logger::WARN)
+      expect(logger.respond_to?(:level)).to be(true)
+    end
+
+    it 'leaves Strings without sensitive params, Numerics and nil unmodified' do
+      logger.info('plain message')
+      logger.info(42)
+      out = buffer.string
+      expect(out).to include('plain message')
+      expect(out).to include('42')
+    end
+
+    it 'masks sensitive query values inside logged text (request log lines)' do
+      logger.info('GET /account/verify-account?key=secret-token&foo=1 HTTP/1.1')
+      out = buffer.string
+      expect(out).to include('key=<FILTERED>')
+      expect(out).to include('foo=1')
+      expect(out).not_to include('secret-token')
+    end
+  end
+
+  # The app formatter's non-String arm; its sink is the null device in test,
+  # so surviving the call is the observable behavior
+  it 'formats a non-String payload through the app logger' do
+    expect { Example.logger.info(probe: 'value') }.not_to raise_error
+  end
+end

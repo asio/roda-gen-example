@@ -1,0 +1,121 @@
+# frozen_string_literal: true
+
+require 'json'
+require 'rack/attack'
+require 'active_support/notifications'
+require 'active_support/cache/redis_cache_store'
+
+# rack-attack looks ActiveSupport::Notifications up once, at require time,
+# which happened before ActiveSupport was loaded here. Hand it the notifier
+# it missed, or the log subscriber at the bottom never fires
+Rack::Attack.notifier ||= ActiveSupport::Notifications
+
+# Must sit OUTSIDE Rack::Session in the stack, so throttled requests never deserialize a session
+class Example
+  # simplecov:disable — env-gated, no test run boots this block
+  configure :production do
+    use Rack::Attack
+  end
+  # simplecov:enable
+end
+
+# Shared store so throttle counters stay in sync across Puma workers
+Rack::Attack.cache.store = ActiveSupport::Cache::RedisCacheStore.new(redis: REDIS)
+
+Rack::Attack.throttle('req/ip', limit: 60, period: 60, &:ip)
+
+# Every credential, token or 2FA-bearing Rodauth route, session-protected ones included.
+# When adding one, also append it to spec/web/rack_attack_spec.rb
+AUTH_POST_PATHS = %w[
+  /account/login
+  /account/create-account
+  /account/confirm-password
+  /account/change-password
+  /account/change-login
+  /account/close-account
+  /account/reset-password-request
+  /account/reset-password
+  /account/verify-account
+  /account/verify-account-resend
+  /account/verify-login-change
+  /account/unlock-account-request
+  /account/unlock-account
+  /account/otp-setup
+  /account/otp-auth
+  /account/otp-disable
+  /account/otp-unlock
+  /account/recovery-codes
+  /account/recovery-auth
+  /account/webauthn-login
+  /account/webauthn-auth
+  /account/webauthn-setup
+  /account/webauthn-remove
+  /account/multifactor-disable
+  /account/gdpr/erase
+].freeze
+
+# Rack::Attack sits outside LocaleKit, so /sv/account/login would miss AUTH_POST_PATHS unstripped
+class << Rack::Attack
+  def auth_post?(req)
+    return false unless req.post?
+
+    AUTH_POST_PATHS.include?(LocaleKit.strip_locale_prefix(req.path))
+  end
+
+  # Rodauth's json feature takes logins as JSON bodies and req.params never parses
+  # those, a JSON credential spray would miss the per-email counter. The read cap
+  # bounds pre-throttle work, the rewind hands the body back to the app untouched
+  def auth_login_param(req)
+    return normalize_login(req.params['login']) unless req.media_type == 'application/json'
+
+    body = req.body&.read(16_385)
+    req.body&.rewind
+    # Oversized and unparseable bodies share one strict bucket, a spray padded
+    # past the cap must not slip the per-email counter
+    return 'invalid' if body.to_s.bytesize > 16_384
+
+    normalize_login(JSON.parse(body.to_s)['login'])
+  rescue JSON::ParserError
+    'invalid'
+  end
+
+  def normalize_login(login)
+    login.to_s.downcase.strip unless login.to_s.empty?
+  end
+end
+
+Rack::Attack.throttle('auth-post/ip', limit: 5, period: 20) do |req|
+  req.ip if Rack::Attack.auth_post?(req)
+end
+
+# Per-email throttle defeats IP rotation against a single account
+Rack::Attack.throttle('auth-post/email', limit: 6, period: 60) do |req|
+  Rack::Attack.auth_login_param(req) if Rack::Attack.auth_post?(req)
+end
+
+# RateLimit-* headers per https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/
+# plus plain retry-after, which this responder must emit itself: setting a custom
+# throttled_responder bypasses Rack::Attack's retry_after_header option
+Rack::Attack.throttled_responder = lambda do |request|
+  match_data  = request.env['rack.attack.match_data']
+  now         = match_data[:epoch_time]
+  retry_after = match_data[:period] - (now % match_data[:period])
+  headers = {
+    'content-type'        => 'text/plain',
+    'retry-after'         => retry_after.to_s,
+    'ratelimit-limit'     => match_data[:limit].to_s,
+    'ratelimit-remaining' => '0',
+    'ratelimit-reset'     => (now + retry_after).to_s
+  }
+  [429, headers, ["Throttled\n"]]
+end
+
+# Regex so a new blocklist or track rule needs no extra subscribe call
+ActiveSupport::Notifications.subscribe(/\.rack_attack\z/) do |name, _start, _finish, _id, payload|
+  req  = payload[:request]
+  kind = name.split('.').first # "throttle" | "blocklist" | "safelist" | "track"
+  rule = req.env['rack.attack.matched']
+  Example.logger.warn(
+    "rack-attack #{kind}=#{rule} ip=#{req.ip} #{req.request_method} #{req.path}"
+  )
+end

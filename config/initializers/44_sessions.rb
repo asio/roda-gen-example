@@ -1,0 +1,64 @@
+# frozen_string_literal: true
+
+require 'rack/session/redis'
+
+class Example
+  # Also gates the rodauth.check_* calls in example.rb
+  class SessionlessPaths
+    DEFAULT_PREFIXES = %w[
+      /heartbeat
+      /assets
+      /fonts
+    ].freeze
+
+    EXACT = %w[
+      /favicon.svg
+      /favicon.ico
+      /apple-touch-icon.png
+      /manifest.webmanifest
+      /robots.txt
+      /service-worker.js
+    ].freeze
+
+    @prefixes = DEFAULT_PREFIXES
+    @prefix_pairs = DEFAULT_PREFIXES.map { |prefix| [prefix, "#{prefix}/"] }.freeze
+
+    class << self
+      def add_prefixes(paths)
+        additions = Array(paths).map(&:to_s).reject(&:empty?)
+        @prefixes = (@prefixes + additions).uniq.freeze
+        @prefix_pairs = @prefixes.map { |prefix| [prefix, "#{prefix}/"] }.freeze
+      end
+
+      def match?(path)
+        return false unless path
+        return true if EXACT.include?(path)
+
+        @prefix_pairs.any? { |exact, child| path == exact || path.start_with?(child) }
+      end
+    end
+  end
+
+  class ConditionalRedisSession
+    def initialize(app, **options)
+      @app         = app
+      @session_app = Rack::Session::Redis.new(app, options)
+    end
+
+    def call(env)
+      sessionless = SessionlessPaths.match?(env['PATH_INFO'])
+      env['app.sessionless'] = sessionless
+
+      sessionless ? @app.call(env) : @session_app.call(env)
+    end
+  end
+
+  # __Host- pins the cookie to the exact secure origin (no subdomain cookie-tossing),
+  # browsers only accept the prefix over https so dev keeps the plain name
+  use ConditionalRedisSession,
+      redis_server: REDIS_OPTIONS,
+      key:          production? ? '__Host-example.sid' : '_example.sid',
+      expire_after: 60 * 60 * 24 * 7,
+      secure:       production?,
+      same_site:    :lax
+end

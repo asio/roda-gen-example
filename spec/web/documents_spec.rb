@@ -1,0 +1,133 @@
+# frozen_string_literal: true
+
+require 'spec_helper'
+
+# LocaleKit 302s bare GETs to /<locale>/…, so the specs target /en/ directly
+RSpec.describe '/documents routes' do
+  def index_csrf_tokens
+    get '/en/documents'
+    form_token = last_response.body[/name="_csrf"\s+value="([^"]+)"/, 1]
+    zone_token = last_response.body[/data-csrf="([^"]+)"/, 1]
+    [form_token, zone_token]
+  end
+
+  def direct_upload(zone_token, body: 'hello world', name: 'hello.txt')
+    file = Rack::Test::UploadedFile.new(StringIO.new(body), 'text/plain', original_filename: name)
+    post '/en/documents/cache', 'file' => file, '_csrf' => zone_token
+    last_response
+  end
+
+  it 'requires authentication' do
+    get '/en/documents'
+    expect(last_response.status).to eq(302)
+    expect(last_response.headers['location']).to include('/account/login')
+  end
+
+  it 'direct-uploads to cache, saves the record and serves it back to its owner' do
+    sign_up_and_log_in
+    form_token, zone_token = index_csrf_tokens
+
+    cached = direct_upload(zone_token)
+    expect(JSON.parse(cached.body)['id']).to start_with("#{Account.last.id}/")
+
+    post '/en/documents', 'files' => [cached.body], '_csrf' => form_token
+    expect(last_response.status).to eq(302)
+
+    record = Document.last
+    expect(record.file.original_filename).to eq('hello.txt')
+
+    get "/en/documents/#{record.id}"
+    expect(last_response.status).to eq(200)
+    expect(last_response.body).to eq('hello world')
+  end
+
+  # An original served inline would publish user content as a same-origin page (stored XSS)
+  it 'serves an uploaded HTML file as a download, never a page' do
+    sign_up_and_log_in
+    form_token, zone_token = index_csrf_tokens
+    cached = direct_upload(zone_token, body: '<script>alert(1)</script>', name: 'evil.html')
+    post '/en/documents', 'files' => [cached.body], '_csrf' => form_token
+
+    get "/en/documents/#{Document.last.id}"
+    expect(last_response.headers['Content-Disposition']).to start_with('attachment')
+    expect(last_response.headers['X-Content-Type-Options']).to eq('nosniff')
+    expect(last_response.headers['Content-Security-Policy']).to eq('sandbox')
+  end
+
+  it 'serves the thumb derivative inline, it is the app\'s own Vips output' do
+    sign_up_and_log_in
+    form_token, zone_token = index_csrf_tokens
+    cached = direct_upload(zone_token, body: Vips::Image.black(1, 1).write_to_buffer('.png'), name: 'dot.png')
+    post '/en/documents', 'files' => [cached.body], '_csrf' => form_token
+
+    get "/en/documents/#{Document.last.id}/thumb"
+    expect(last_response.status).to eq(200)
+    expect(last_response.headers['Content-Disposition']).to start_with('inline')
+  end
+
+  # The cached-file JSON rides back through hidden form fields, so the client
+  # owns it at submit time
+  it 'drops forged metadata keys and a tampered relative_path at assign' do
+    sign_up_and_log_in
+    form_token, zone_token = index_csrf_tokens
+    cached = JSON.parse(direct_upload(zone_token).body)
+    cached['metadata'].merge!('admin' => true, 'relative_path' => '../../etc/passwd')
+
+    post '/en/documents', 'files' => [JSON.generate(cached)], '_csrf' => form_token
+    expect(last_response.status).to eq(302)
+
+    metadata = Document.last.file.metadata
+    expect(metadata.keys).to match_array(%w[filename size mime_type])
+  end
+
+  it 'keeps a sane relative_path through the replay' do
+    sign_up_and_log_in
+    form_token, zone_token = index_csrf_tokens
+    file = Rack::Test::UploadedFile.new(StringIO.new('x'), 'text/plain', original_filename: 'a.txt')
+    post '/en/documents/cache', 'file' => file, 'relative_path' => 'photos/2026/a.txt', '_csrf' => zone_token
+
+    post '/en/documents', 'files' => [last_response.body], '_csrf' => form_token
+    expect(Document.last.file.metadata['relative_path']).to eq('photos/2026/a.txt')
+  end
+
+  # Vips.block_untrusted (37_shrine.rb) keeps CVE-prone loaders away from user
+  # bytes, a blocked format uploads fine and just gets no thumb
+  it 'uploads an SVG without running it through Vips' do
+    sign_up_and_log_in
+    form_token, zone_token = index_csrf_tokens
+    cached = direct_upload(zone_token, body: '<svg xmlns="http://www.w3.org/2000/svg"/>', name: 'pic.svg')
+    post '/en/documents', 'files' => [cached.body], '_csrf' => form_token
+
+    record = Document.last
+    expect(record.file.original_filename).to eq('pic.svg')
+    get "/en/documents/#{record.id}/thumb"
+    expect(last_response.status).to eq(404)
+  end
+
+  # The cache location carries the uploader's account id, so a leaked id
+  # answers 422 for everyone else
+  it 'refuses to attach another account\'s cached file' do
+    sign_up_and_log_in
+    _form_token, zone_token = index_csrf_tokens
+    stolen = direct_upload(zone_token).body
+
+    sign_up_and_log_in
+    form_token, = index_csrf_tokens
+    expect { post '/en/documents', 'files' => [stolen], '_csrf' => form_token }
+      .not_to change(Document, :count)
+    expect(last_response.status).to eq(422)
+  end
+
+  it 'hides files from other accounts' do
+    sign_up_and_log_in
+    _form_token, zone_token = index_csrf_tokens
+    cached = direct_upload(zone_token)
+    form_token, = index_csrf_tokens
+    post '/en/documents', 'files' => [cached.body], '_csrf' => form_token
+    record = Document.last
+
+    sign_up_and_log_in
+    get "/en/documents/#{record.id}"
+    expect(last_response.status).to eq(404)
+  end
+end

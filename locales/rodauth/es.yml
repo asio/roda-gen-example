@@ -1,0 +1,13 @@
+# Overrides for a few rodauth-i18n strings, keep this file SMALL
+es:
+  rodauth:
+    verify_account_email_subject: Bienvenido — verifique su cuenta
+    reset_password_email_subject: Restablecer su contraseña
+    webauthn_last_use_label: Último uso
+    # rodauth-i18n 0.11 ships es without these three webauthn keys
+    webauthn_authenticator_added_email_subject: Autenticador WebAuthn añadido
+    webauthn_authenticator_removed_email_subject: Autenticador WebAuthn eliminado
+    webauthn_invalid_webauthn_id_message: no se encontró ninguna clave WebAuthn con ese id
+    # One text for unknown, wrong-password and unverified logins (enumeration)
+    no_matching_login_message: login o contraseña no válidos
+    unverified_account_message: login o contraseña no válidos

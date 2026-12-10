@@ -1,0 +1,44 @@
+<section class="prose prose-sm max-w-3xl mx-auto">
+  <h1><%= t('legal.contact.title') %></h1>
+  <p><%= t('legal.contact.intro') %></p>
+
+  <h2><%= t('legal.contact.company_heading') %></h2>
+  <dl class="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 not-prose text-sm">
+    <dt class="font-medium"><%= t('legal.contact.company_name') %></dt>
+    <dd><%= ExampleConfig.site.company.name %></dd>
+
+    <dt class="font-medium"><%= t('legal.contact.org_nr') %></dt>
+    <dd><%= ExampleConfig.site.company.org_nr %></dd>
+
+    <% if ExampleConfig.site.company.vat_id %>
+      <dt class="font-medium"><%= t('legal.contact.vat_id') %></dt>
+      <dd><%= ExampleConfig.site.company.vat_id %></dd>
+    <% end %>
+
+    <% if ExampleConfig.site.company.representative %>
+      <dt class="font-medium"><%= t('legal.contact.representative') %></dt>
+      <dd><%= ExampleConfig.site.company.representative %></dd>
+    <% end %>
+  </dl>
+
+  <h2><%= t('legal.contact.address_heading') %></h2>
+  <p>
+    <%= ExampleConfig.site.address.street %><br>
+    <%= ExampleConfig.site.address.postal_code %> <%= ExampleConfig.site.address.city %><br>
+    <%= ExampleConfig.site.address.country %>
+  </p>
+
+  <h2><%= t('legal.contact.contact_heading') %></h2>
+  <dl class="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 not-prose text-sm">
+    <dt class="font-medium"><%= t('legal.contact.email') %></dt>
+    <dd><a href="mailto:<%= ExampleConfig.site.contact.email %>"><%= ExampleConfig.site.contact.email %></a></dd>
+
+    <% if ExampleConfig.site.contact.phone %>
+      <dt class="font-medium"><%= t('legal.contact.phone') %></dt>
+      <dd><%= ExampleConfig.site.contact.phone %></dd>
+    <% end %>
+  </dl>
+
+  <h2><%= t('legal.contact.supervisory_heading') %></h2>
+  <p><%= ExampleConfig.site.regulator.supervisory_body %></p>
+</section>

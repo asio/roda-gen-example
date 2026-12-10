@@ -1,0 +1,23 @@
+# frozen_string_literal: true
+
+# Run daily by example-shrine-cleanup.timer, also from bin/shrine_clean_cache
+module Daemons
+  module ShrineCacheCleaner
+    SETTING_NAME = 'file_cache_retention'
+
+    def self.cleanup!(
+      retention_seconds: Settings.for_system(SETTING_NAME).to_i,
+      logger:            Example.logger
+    )
+      cutoff  = Time.now - retention_seconds
+      deleted = 0
+      # trash holds GDPR-erased files parked by UploadServing.trash!
+      Shrine.storages.values_at(:cache, :trash).each do |storage|
+        storage.clear! { |path| path.mtime < cutoff && (deleted += 1) }
+      end
+      logger.info(
+        "[shrine_cache_cleaner] removed #{deleted} cache/trash file(s) older than #{retention_seconds}s"
+      )
+    end
+  end
+end

@@ -1,0 +1,67 @@
+# frozen_string_literal: true
+
+require 'spec_helper'
+
+RSpec.describe 'RBAC audit attribution in a request' do
+  let(:app) do
+    Class.new(Example) do
+      route do |r|
+        # account_id param stands in for Rodauth's session, as= mimics a
+        # become_account switch: account_id is the target, previous_account_id the admin
+        r.is('grant') do
+          if (as = r.params['as'])
+            session['account_id']          = Integer(as)
+            session['previous_account_id'] = Integer(r.params['account_id'])
+          else
+            session['account_id'] = Integer(r.params['account_id'])
+          end
+          AccountPrivilege.create(account_id: Integer(r.params['target']), privilege_id: 'flags.read')
+          'granted'
+        end
+      end
+    end.freeze.app
+  end
+
+  let(:account) do
+    Account.create(email: Faker::Internet.email(name: "granter-#{SecureRandom.hex(4)}"), status_id: 2)
+  end
+  let(:target) do
+    Account.create(email: Faker::Internet.email(name: "grantee-#{SecureRandom.hex(4)}"), status_id: 2)
+  end
+
+  it 'attributes the grant to the signed-in account' do
+    get "/en/grant?account_id=#{account.id}&target=#{target.id}"
+    row = last_audit('rbac.account_privilege.grant', request_id: last_request_id)
+    expect(row[:actor_id]).to eq(account.id)
+    expect(row[:actor_label]).to eq(account.email)
+  end
+
+  it 'carries the request context the model hook could not know' do
+    get "/en/grant?account_id=#{account.id}&target=#{target.id}"
+    row = last_audit('rbac.account_privilege.grant', request_id: last_request_id)
+    expect(row[:request_id]).to eq(last_request_id)
+    expect(row[:ip_address]).not_to be_nil
+  end
+
+  it 'records the payload identifying who was granted what' do
+    get "/en/grant?account_id=#{account.id}&target=#{target.id}"
+    row = last_audit('rbac.account_privilege.grant', request_id: last_request_id)
+    # JSONBHash composes Hash rather than subclassing it and RSpec's include misreads it, so slice to a plain Hash
+    expect(row[:payload].slice('account_id', 'privilege_id'))
+      .to eq('account_id' => target.id, 'privilege_id' => 'flags.read')
+  end
+
+  it 'names the impersonated account as actor and the admin as impersonator' do
+    impersonated = Account.create(email: Faker::Internet.email(name: "imp-#{SecureRandom.hex(4)}"), status_id: 2)
+    get "/en/grant?account_id=#{account.id}&as=#{impersonated.id}&target=#{target.id}"
+
+    row = last_audit('rbac.account_privilege.grant', request_id: last_request_id)
+    expect(row[:actor_id]).to eq(impersonated.id)
+    expect(row[:metadata]['impersonator_id']).to eq(account.id)
+  end
+
+  it 'clears the resolver after the request so it cannot leak onto the next one' do
+    get "/en/grant?account_id=#{account.id}&target=#{target.id}"
+    expect(AuditContext.resolver).to be_nil
+  end
+end

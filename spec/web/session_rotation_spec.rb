@@ -1,0 +1,33 @@
+# frozen_string_literal: true
+
+require 'spec_helper'
+
+RSpec.describe 'session rotation at authentication' do
+  def sid_cookie = '_example.sid'
+
+  def sid = rack_mock_session.cookie_jar[sid_cookie]
+
+  # The login page writes the CSRF secret, so a session exists before authentication
+  it 'issues a fresh session id at login and kills the fixated one' do
+    get '/account/login'
+    fixated = sid
+    sign_up_and_log_in
+    expect(sid).not_to eq(fixated)
+
+    rack_mock_session.cookie_jar[sid_cookie] = fixated
+    get '/account/change-password'
+    follow_redirect! while last_response.redirect?
+    expect(last_request.path).to end_with('/account/login')
+  end
+
+  # Closing outside Rodauth (admin tooling, SQL) removes no session rows, the
+  # prelude guard has to end the session instead
+  it 'ends a live session whose account was closed behind Rodauth\'s back' do
+    account = sign_up_and_log_in
+    Account.where(id: account.id).update(status_id: 3)
+
+    get '/account/profile'
+    follow_redirect! while last_response.redirect?
+    expect(last_request.path).to end_with('/account/login')
+  end
+end

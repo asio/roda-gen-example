@@ -1,0 +1,57 @@
+# frozen_string_literal: true
+
+require_relative 'config/boot'
+require 'roda'
+
+class Example < Roda
+end
+
+Dir[File.expand_path('config/initializers/*.rb', __dir__)].each { |f| require f }
+
+# Development loads these through rack-unreloader in config.ru
+class Example
+  configure :test, :production do
+    require_relative 'models'
+    Dir[File.expand_path('helpers/*.rb', __dir__)].each { require it }
+    Dir[File.expand_path('routes/*.rb',  __dir__)].each { require it }
+  end
+
+  route do |r|
+    r.public
+    r.assets
+    check_csrf!
+
+    # Without these :active_sessions and :session_expiration only TRACK timestamps.
+    # Sessionless paths skip Rack::Session::Redis (44_sessions.rb) and have nothing to inspect
+    unless env.fetch('app.sessionless') { SessionlessPaths.match?(r.path_info) }
+      # A valid remember cookie restores an expired session as a single-factor
+      # login (authenticated_by ['remember']); runs before the checks so the
+      # restored session has its active-session row when they look. Not while
+      # impersonating: the cookie is the admin's, and become_account's switched
+      # session has no authenticated_by for load_memory to inspect
+      rodauth.load_memory unless impersonating?
+      rodauth.check_active_session
+      rodauth.check_session_expiration
+      # A grant revoked mid-impersonation must not keep the session acting as the target
+      enforce_impersonation_grant! if impersonating?
+      # current_account refuses closed accounts, a session Rodauth still honors
+      # for one must end instead of rendering with no account loaded
+      if rodauth.logged_in? && current_account.nil?
+        rodauth.clear_session
+        r.redirect rodauth.login_path
+      end
+    end
+
+    # Rodauth's route_hash matches unprefixed paths, so /account/login loops without r.on
+    r.on 'account' do
+      r.rodauth
+      r.pass
+    end
+
+    r.hash_branches
+  end
+
+  # simplecov:disable — production-only
+  freeze if production?
+  # simplecov:enable
+end

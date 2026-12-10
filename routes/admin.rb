@@ -1,0 +1,125 @@
+# frozen_string_literal: true
+
+# POST actions take the target id in the body so one route_csrf token covers each fixed path
+class Example
+  ADMIN_ACCOUNT_COLUMNS = [
+    Sequel[:accounts][:id].as(:id),
+    Sequel[:accounts][:email].as(:email),
+    Sequel[:account_profiles][:first_name].as(:first_name),
+    Sequel[:account_profiles][:last_name].as(:last_name)
+  ].freeze
+
+  hash_branch('admin') do |r|
+    rodauth.require_authentication
+
+    r.on 'accounts' do
+      r.get 'search' do
+        require_privilege! 'accounts.impersonate'
+        query = r.params['q'].to_s.strip
+        next [] if query.empty?
+
+        term = "%#{query.gsub(/[%_\\]/, '\\\\\\0')}%"
+        admin_account_rows(
+          Account
+            .exclude(Sequel[:accounts][:id] => DB[:account_lockouts].select(:id))
+            .where(Sequel.ilike(Sequel[:accounts][:email], term) |
+                   Sequel.ilike(Sequel[:account_profiles][:first_name], term) |
+                   Sequel.ilike(Sequel[:account_profiles][:last_name], term))
+            .limit(10)
+        )
+      end
+
+      r.get 'locked' do
+        require_privilege! 'accounts.unlock'
+        admin_account_rows(
+          Account.where(Sequel[:accounts][:id] => DB[:account_lockouts].select(:id))
+                 .reverse(Sequel[:accounts][:id]).limit(50)
+        )
+      end
+
+      r.post 'unlock' do
+        require_privilege! 'accounts.unlock'
+        target = admin_target!(r)
+        DB[:account_lockouts].where(id: target.id).delete
+        DB[:account_login_failures].where(id: target.id).delete
+        # The target's language, not the admin's request locale
+        locale = (target.profile&.language || I18n.default_locale).to_s
+        ExampleMailer.sendmail('/account-unlocked', target.email, locale)
+        audit_admin_action('admin.account.unlock', target)
+        flash[:notice] = t('admin.locked_accounts.unlocked', email: target.email)
+        r.redirect '/'
+      end
+    end
+
+    r.on 'flags' do
+      r.get true do
+        require_privilege! 'flags.read'
+        @flags      = Flipper.features.sort_by(&:key)
+        @can_manage = current_account.privilege?('flags.manage')
+        view('admin/flags')
+      end
+
+      r.post true do
+        require_privilege! 'flags.manage'
+        key = r.params['key'].to_s.strip
+        r.halt(422) if key.empty?
+
+        Flipper.add(key)
+        audit_flag(key, 'add')
+        flash[:notice] = t('admin.flags.created', key: key)
+        r.redirect '/admin/flags'
+      end
+
+      r.post String do |key|
+        require_privilege! 'flags.manage'
+        apply_flag_op(Flipper[key], r.params['op'].to_s, r.params['value'])
+        audit_flag(key, r.params['op'].to_s)
+        flash[:notice] = t('admin.flags.updated', key: key)
+        r.redirect '/admin/flags'
+      end
+    end
+
+    # Audit while current_account is still the admin, become_account switches
+    # Rodauth's own session value to the target
+    r.post 'impersonate' do
+      require_privilege! 'accounts.impersonate'
+      target = admin_target!(r)
+      refuse_impersonation!(r, target, impersonation_refusal(target))
+
+      audit_admin_action('admin.impersonate.start', target)
+      start_impersonation!(target)
+      r.redirect '/'
+    end
+
+    r.post 'stop-impersonating' do
+      if impersonating?
+        stop_impersonation!
+      else
+        log_audit(action: 'admin.impersonate.stop', actor_type: :admin,
+                  actor_id: current_account.id, actor_label: current_account.email, status: :success)
+      end
+      r.redirect '/'
+    end
+  end
+
+  def admin_target!(request)
+    target = Account.with_pk(request.params['account_id'].to_i)
+    request.halt(404) unless target
+    target
+  end
+
+  # Under an impersonated session log_audit adds metadata.impersonator_id by itself
+  def audit_admin_action(action, target)
+    log_audit(action: action, actor_type: :admin, actor_id: current_account.id,
+              actor_label: current_account.email, status: :success,
+              payload: { target_account_id: target.id })
+  end
+
+  def admin_account_rows(dataset)
+    dataset
+      .join(:account_profiles, account_id: :id)
+      .select(*ADMIN_ACCOUNT_COLUMNS)
+      .naked.all
+      .map { |row| { id: row[:id], email: row[:email], name: "#{row[:first_name]} #{row[:last_name]}".strip } }
+  end
+end

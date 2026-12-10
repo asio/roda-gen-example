@@ -1,0 +1,47 @@
+[Unit]
+Description=Example — ensure next audit_log partition exists
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+User=deploy
+WorkingDirectory=/var/www/example
+Environment=RACK_ENV=production
+
+# [2] keeps one period ahead so the midnight boundary tick finds the next partition in place
+ExecStart=/usr/local/bin/bundle exec rake audit:add_next[2]
+
+StandardOutput=journal
+StandardError=journal
+
+# Hardening — paths assume the /var/www/example layout. A home-directory
+# deploy needs ProtectHome=false (ProtectSystem=strict keeps the code read-only
+# there too) and both app ReadWritePaths pointed at its tree
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+# tmp holds puma.sock, upload is Shrine's storage; - tolerates a boot before
+# the directory exists
+ReadWritePaths=-/var/www/example/tmp
+ReadWritePaths=-/var/www/example/upload
+# Production Redis listens on a unix socket under /run/redis
+ReadWritePaths=-/run/redis
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# MemoryDenyWriteExecute stays off, YJIT rewrites its own code pages at runtime

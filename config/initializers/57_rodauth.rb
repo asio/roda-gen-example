@@ -1,0 +1,447 @@
+# frozen_string_literal: true
+
+require 'rodauth'
+
+# A nil argon2_secret peppers nothing and hashes still verify, so unlike
+# hmac_secret (require_hmac_secret) nothing downstream would ever notice
+argon2_secret = ExampleConfig.rodauth.argon2_secret.to_s
+if argon2_secret.length < 32 || argon2_secret.include?('replace_me')
+  raise 'rodauth.argon2_secret is missing or unfilled, run `rake secrets:install`'
+end
+
+class Example
+  plugin :rodauth do
+    enable :create_account, :verify_account, :verify_account_grace_period,
+           :login, :logout, :remember, :become_account,
+           :reset_password, :reset_password_notify,
+           :change_password, :change_password_notify,
+           :change_login, :verify_login_change,
+           :close_account, :confirm_password,
+           :otp, :otp_unlock, :otp_lockout_email, :otp_modify_email,
+           :webauthn, :webauthn_login, :webauthn_autofill, :webauthn_modify_email,
+           :recovery_codes,
+           :two_factor_base,
+           :lockout, :active_sessions, :session_expiration, :account_expiration,
+           :password_complexity, :disallow_common_passwords,
+           :password_grace_period,
+           :argon2, :i18n,
+           :json, :internal_request
+
+    # enable :jwt, :jwt_cors, :jwt_refresh
+    # jwt_secret { ExampleConfig.rodauth.jwt_secret }
+
+    # account_password_hashes lives in rodauth_secrets, the web role has EXECUTE on
+    # rodauth_get_salt and rodauth_valid_password_hash but no SELECT on the table
+    password_hash_table Sequel[:rodauth_secrets][:account_password_hashes]
+    account_status_column :status_id
+
+    prefix '/account'
+
+    hmac_secret    { ExampleConfig.rodauth.hmac_secret }
+    argon2_secret  { ExampleConfig.rodauth.argon2_secret }
+
+    # Pinned, not request.host, or a hostile Host header sends reset-password links to the
+    # attacker. HostAllowlist in 26_host_allowlist.rb is the request-layer half
+    base_url { "#{ExampleConfig.site.domain.scheme}://#{ExampleConfig.site.domain.host}" }
+    domain   { ExampleConfig.site.domain.host }
+
+    # Explicit no-op: create-account's verify grace keeps the fresh account
+    # logged in, and the login page must stay reachable to switch accounts.
+    # Defining it silences Rodauth's configure-time advisory
+    already_logged_in { nil }
+
+    otp_issuer { ExampleConfig.site.company.name }
+
+    # rp_id stays derived from base_url's host. Registered passkeys are bound to it
+    # forever, changing the domain orphans every key
+    webauthn_rp_name { ExampleConfig.site.company.name }
+
+    # A user-verified passkey (Face ID, fingerprint, device PIN) is possession plus
+    # inherence, so the session gets marked two-factor-authenticated and 2FA-gated
+    # pages open without another factor
+    webauthn_login_user_verification_additional_factor? true
+
+    # 1s TOTP period so browser specs do not sleep 30s between OTP submits (otp_update_last_use
+    # guard). No QR app supports a custom period, so production stays at 30s
+    otp_interval(1) if Example.test?
+
+    # Block form so SettingSystemDefault changes apply without restart.
+    # bcrypt's 72-byte cap is a HARD limit and stays in code
+    password_minimum_length { Settings.for_system('password_minimum_length') }
+    password_maximum_bytes  72
+    password_meets_requirements? do |password|
+      super(password) && password !~ /\A(.)\1+\z/ # not all the same char
+    end
+
+    max_invalid_logins          { Settings.for_system('max_invalid_logins') }
+    session_inactivity_timeout  { Settings.for_system('session_inactivity_timeout').to_i }
+    max_session_lifetime        { Settings.for_system('max_session_lifetime').to_i }
+    verify_account_grace_period { Settings.for_system('verify_account_grace_period').to_i }
+
+    # Hash form required, Sequel.date_add emits timestamp + INTERVAL, a raw integer
+    # gives timestamp + 86400 which PG rejects
+    account_lockouts_deadline_interval do
+      { seconds: Settings.for_system('account_lockouts_deadline_interval').to_i }
+    end
+    reset_password_deadline_interval do
+      { seconds: Settings.for_system('reset_password_deadline_interval').to_i }
+    end
+    verify_login_change_deadline_interval do
+      { seconds: Settings.for_system('verify_login_change_deadline_interval').to_i }
+    end
+
+    # Sequel.date_add wants an interval Hash, a bare Integer raises at the
+    # first deadline extension
+    remember_period { { seconds: Settings.for_system('remember_period').to_i } }
+
+    extend_remember_deadline? true
+
+    remember_cookie_options(
+      path:     '/',
+      httponly: true,
+      samesite: :lax,
+      secure:   Example.production?
+    )
+
+    password_grace_period { Settings.for_system('password_grace_period').to_i }
+
+    # Always, regardless of password_grace_period
+    change_login_requires_password?  { true }
+    close_account_requires_password? { true }
+
+    # Straight to /otp-auth only when TOTP is the sole method. The selector handles
+    # webauthn-and-OTP accounts, and the OTP-removed-but-recovery-codes-remain case,
+    # otherwise /otp-auth to /multifactor-manage loops
+    two_factor_auth_required_redirect do
+      otp_exists? && !webauthn_setup? ? otp_auth_path : two_factor_auth_path
+    end
+
+    # Without this, disabling OTP leaves recovery_codes rows that keep
+    # uses_two_factor_authentication? true with no primary method to satisfy it
+    auto_remove_recovery_codes? true
+
+    # :account_expiration is on for last_login_at / last_activity_at tracking only
+    account_expired? { false }
+
+    template_opts views: 'views/rodauth'
+
+    email_subject_prefix          { "[#{ExampleConfig.site.company.name}] " }
+    # Same sender as the bundled mailers, for DMARC alignment
+    email_from                    { ExampleConfig.mail.accounts.default.from }
+    # No subject overrides, rodauth-i18n resolves *_email_subject from locales/rodauth/{en,sv,tru}.yml
+
+    # Default redirect is /, which the scaffold does not ship
+    verify_account_redirect { login_path }
+    reset_password_redirect { login_path }
+
+    # Unknown, wrong-password and unverified logins must be indistinguishable
+    # (account enumeration). The texts live in locales/rodauth/*.yml, the resend
+    # link stays unconditional in _login_form_footer_links below, and the flow
+    # shape of multi-phase login still reveals verified accounts — the throttles
+    # in 25_rack_attack.rb are the mitigation for that
+    auth_class_eval do
+      # Must run before verify_account's before_login_attempt, which halts
+      # with its own "awaiting verification" resend view. The user-facing error
+      # is blinded, the audit trail keeps the truth
+      def before_login_attempt
+        unless open_account?
+          scope.log_audit(
+            action:      :'user.login',
+            actor_type:  :user,
+            actor_id:    account[:id],
+            actor_label: account[:email],
+            status:      :failure,
+            payload:     { reason: 'unverified' }
+          )
+          throw_error_reason(:no_matching_login, no_matching_login_error_status,
+                             login_param, no_matching_login_message)
+        end
+        super
+      end
+
+      # JSON clients see the erroring field name, wrong-password at login must
+      # not name a different field than an unknown email. HTML keeps the
+      # password field: phase two renders no login input to attach an error to,
+      # and it is only reachable for an account that exists
+      def throw_error_reason(reason, status, field, message)
+        if current_route == :login && reason == :invalid_password
+          field   = login_param if use_json?
+          message = no_matching_login_message
+        end
+        super
+      end
+
+      # verify_account appends the resend link only when the submitted email
+      # maps to an unverified account, which answers the question by itself
+      def _login_form_footer_links
+        links = super
+        links.delete_if { |_, path, _| path == verify_account_resend_path }
+        links << [30, verify_account_resend_path, verify_account_resend_link_text]
+        links
+      end
+    end
+
+    # No account row exists, so the submitted email rides in actor_label
+    after_no_matching_login do
+      scope.log_audit(
+        action:      :'user.login',
+        actor_type:  :user,
+        actor_label: param(login_param),
+        status:      :failure,
+        payload:     { reason: 'no_matching_login' }
+      )
+      # An unknown email skips the hash and answers measurably faster than a
+      # wrong password. Multi-phase phase one carries no password and hashes
+      # nothing on either path, so only hash when a password was submitted
+      Argon2::Password.create(param(password_param).to_s) if param_or_nil(password_param)
+    end
+
+    # One answer for every address: missing, unverified and recently-sent all
+    # respond exactly like sent. An empty login still gets the normal error
+    before_reset_password_request_route do
+      login = param_or_nil(login_param)
+      if request.post? && login &&
+         (!account_from_login(login) || !open_account? || reset_password_email_recently_sent?)
+        set_notice_flash reset_password_email_sent_notice_flash
+        redirect reset_password_email_sent_redirect
+      end
+    end
+
+    # Same blinding for the verification resend form
+    before_verify_account_resend_route do
+      login = param_or_nil(login_param)
+      if request.post? && login &&
+         (!account_from_login(login) || !allow_resending_verify_account_email? ||
+          verify_account_email_recently_sent?)
+        set_notice_flash verify_account_email_sent_notice_flash
+        redirect verify_account_email_sent_redirect
+      end
+    end
+
+    before_create_account do
+      %w[first_name last_name address postal_code city country
+         language time_zone mobile_number personal_identity_number].each do |field|
+        value = param_or_nil(field)
+        next unless value.blank?
+
+        throw_error_status(422, field, scope.t('validation.must_not_be_blank'))
+      end
+    end
+
+    after_create_account do
+      # param_or_nil only nils MISSING keys, the gender FK rejects ""
+      optional = ->(key) { (v = param_or_nil(key)) && !v.empty? ? v : nil }
+      profile = AccountProfile.create(
+        account_id:               account_id,
+        first_name:               param('first_name'),
+        last_name:                param('last_name'),
+        address:                  param('address'),
+        postal_code:              param('postal_code'),
+        city:                     param('city'),
+        country:                  param('country'),
+        language:                 param('language'),
+        time_zone:                param('time_zone'),
+        mobile_number:            param('mobile_number'),
+        personal_identity_number: param('personal_identity_number'),
+        gender:                   optional.call('gender')
+      )
+      # Incident responders read the row without joining account_profiles,
+      # this PII is redacted on erasure (lib/gdpr.rb erase!)
+      log_audit_event(
+        :'user.account.create',
+        { email: account[:email] },
+        payload: {
+          after: profile.values.slice(
+            :first_name, :last_name,
+            :address, :postal_code, :city, :country,
+            :language, :time_zone,
+            :mobile_number,
+            :personal_identity_number, :gender
+          ).merge(email: account[:email]).compact
+        }
+      )
+    end
+
+    after_login do
+      # A fresh SID at every authentication, a fixated pre-login session id must
+      # not become an authenticated one
+      request.env['rack.session.options'][:renew] = true
+
+      # remember_login does not fire after_remember, so audit inline
+      if param_or_nil('remember')
+        remember_login
+        log_audit_event(:'user.remember.set')
+      end
+
+      log_audit_event(authenticated_by.include?('webauthn') ? :'user.webauthn.auth' : :'user.password.auth')
+
+      # user.login means authentication is complete. A UV passkey is already
+      # two-factor here; a non-UV one is possession only and gets the same 2FA
+      # prompt as a password login when another factor exists. Only a
+      # passkey-only account completes on possession — the selector would
+      # dead-end, it excludes the method just used — and its row says so
+      if two_factor_authenticated? || !uses_two_factor_authentication?
+        log_audit_event(:'user.login')
+      elsif authenticated_by.include?('webauthn') && !otp_exists? && !recovery_codes_available?
+        log_audit_event(:'user.login', {}, payload: { user_verified: false })
+      else
+        require_two_factor_authenticated
+      end
+    end
+    # attempts is nil for unknown emails (Rodauth only tracks known accounts)
+    after_login_failure do
+      attempts = account && DB[:account_login_failures].where(id: account[:id]).get(:number)
+      log_audit_event(
+        :'user.login',
+        {},
+        status:  :failure,
+        payload: { reason: 'invalid_password', attempts:, lockout_threshold: max_invalid_logins }
+      )
+    end
+    # after_logout has nil session_value and account. It forgets the remember
+    # cookie: rodauth leaves it, and with load_memory in the route prelude the
+    # next request would log the browser right back in
+    before_logout                { log_audit_event(:'user.logout') }
+    after_logout                 { forget_login }
+    after_reset_password_request { log_audit_event(:'user.password.reset_request') }
+    after_load_memory do
+      # The anonymous SID must not become an authenticated one
+      request.env['rack.session.options'][:renew] = true
+      log_audit_event(:'user.remember.auth')
+    end
+    # user.login for 2FA accounts fires here, after_login emits it for no-2FA
+    after_two_factor_authentication do
+      event = case authenticated_by.last
+              when 'recovery_code' then :'user.recovery_codes.auth'
+              when 'webauthn'      then :'user.webauthn.auth'
+              else                      :'user.otp.auth'
+              end
+      log_audit_event(event)
+      log_audit_event(:'user.login')
+    end
+    after_remember { log_audit_event(:'user.remember.set') }
+
+    # Never log the hash or plaintext
+    after_change_password { log_audit_event(:'user.password.change') }
+    after_reset_password do
+      key = session[reset_password_session_key] || param_or_nil(reset_password_key_param)
+      log_audit_event(:'user.password.reset', { key: key })
+    end
+
+    # status_id 1=unverified, 2=verified, 3=closed
+    before_change_login { @audit_before_email = account[:email] }
+    after_change_login do
+      log_audit_event(
+        :'user.email.change',
+        {},
+        payload: { before: { email: @audit_before_email },
+                   after:  { email: account[:email] } }
+      )
+    end
+
+    # Rodauth's GET stashes the URL key in the session and redirects, so the POST has no
+    # param. Safe to log, the account_*_keys row is already gone
+    after_verify_account do
+      key = session[verify_account_session_key] || param_or_nil(verify_account_key_param)
+      log_audit_event(:'user.account.verify',
+                      { key: key },
+                      payload: { after: { status_id: account[:status_id] } })
+    end
+
+    after_verify_login_change do
+      key = session[verify_login_change_session_key] ||
+            param_or_nil(verify_login_change_key_param)
+      log_audit_event(:'user.email.verify',
+                      { key: key },
+                      payload: { after: { email_verified: true, email: account[:email] } })
+    end
+
+    before_close_account { @audit_before_status = account[:status_id] }
+    after_close_account do
+      log_audit_event(
+        :'user.account.close',
+        {},
+        payload: { before: { status_id: @audit_before_status },
+                   after:  { status_id: account[:status_id] } }
+      )
+    end
+
+    after_otp_setup do
+      log_audit_event(:'user.otp.setup', {},
+                      payload: { after: { otp_enabled: true } })
+    end
+    after_otp_disable do
+      log_audit_event(:'user.otp.disable', {},
+                      payload: { after: { otp_enabled: false } })
+    end
+    after_otp_unlock_auth_success do
+      log_audit_event(:'user.otp.unlock', {},
+                      payload: { after: { otp_locked: false } })
+    end
+    after_webauthn_setup do
+      log_audit_event(:'user.webauthn.setup', {},
+                      payload: { after: { webauthn_keys: account_webauthn_ids.length } })
+    end
+    after_webauthn_remove do
+      log_audit_event(:'user.webauthn.remove', {},
+                      payload: { after: { webauthn_keys: account_webauthn_ids.length } })
+    end
+    after_webauthn_auth_failure do
+      log_audit_event(:'user.webauthn.auth', {}, status: :failure)
+    end
+
+    after_add_recovery_codes do
+      # Codes are one-time auth tokens, count alone surfaces regeneration spikes
+      log_audit_event(:'user.recovery_codes.add', {},
+                      payload: { after: { codes_generated: recovery_codes.length } })
+    end
+
+    # :denied not :failure, the preceding user.login failure rows already carry the attempts
+    after_account_lockout do
+      log_audit_event(:'user.lockout', {}, status:  :denied,
+                                           payload: { after: { locked: true } })
+    end
+    after_unlock_account do
+      key = session[unlock_account_session_key] || param_or_nil(unlock_account_key_param)
+      log_audit_event(:'user.lockout.clear',
+                      { key: key },
+                      payload: { after: { locked: false } })
+    end
+
+    auth_class_eval do
+      # actor_id falls back to account[:id] for before-session hooks, authenticated_by
+      # in metadata answers "was 2FA actually used?"
+      # :reek:LongParameterList
+      def log_audit_event(action, metadata = {}, status: :success, payload: nil)
+        scope.log_audit(
+          action:      action,
+          actor_type:  :user,
+          actor_id:    session_value || account&.dig(:id),
+          actor_label: account&.dig(:email),
+          status:      status,
+          metadata:    metadata.merge(methods: authenticated_by).compact,
+          payload:     payload
+        )
+      end
+
+      # No toast while an inline field_error renders, general errors still toast
+      def set_error_flash(msg)
+        return if @field_errors && !@field_errors.empty?
+
+        super
+      end
+    end
+  end
+end
+
+require_relative '../../helpers/authorization_helper'
+
+# 51_locale_kit.rb's user_locale_resolver calls CurrentAccountHelper.lookup from middleware scope
+require_relative '../../helpers/current_account_helper'
+require_relative '../../helpers/impersonation_helper'
+
+class Example
+  plugin AuthorizationHelper
+  plugin CurrentAccountHelper
+  plugin ImpersonationHelper
+end

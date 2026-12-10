@@ -1,0 +1,33 @@
+# frozen_string_literal: true
+
+class Example
+  # :empty_403 skips error_handler, 48_errors.rb's status_handler(403) renders the page
+  plugin :route_csrf, csrf_failure: :empty_403 # rubocop:disable Naming/VariableNumber -- Roda plugin's option name
+
+  # consent_kit must keep emit_csp false (52_consent_kit.rb) and the proxy must not set CSP,
+  # a second CSP header intersects this one. gated_bundles need their domains listed here
+  plugin :content_security_policy do |csp|
+    csp.default_src :self
+    csp.script_src  :self
+    csp.style_src   :self
+    csp.font_src    :self
+    csp.img_src     :self, 'data:'
+    csp.connect_src :self
+    csp.frame_src   :self
+    # None of these fall back to default_src: without form_action injected markup
+    # can exfiltrate via <form action>, without base_uri an injected <base href>
+    # rebases every relative script URL, frame_ancestors is the CSP successor to
+    # the Caddyfile's X-Frame-Options (which stays for pre-CSP2 browsers)
+    csp.form_action     :self
+    csp.base_uri        :none
+    csp.frame_ancestors :none
+  end
+
+  # No :ip_from_header, it returns the whole comma-separated XFF header and fails the inet
+  # cast in AuditLog.record. Multi-proxy deploys (CDN, Caddy, app) set Caddy's trusted_proxies instead
+
+  # Rack prefers the RFC 7239 Forwarded header over X-Forwarded-For, but Caddy only manages
+  # X-Forwarded-*, so a client-sent Forwarded: for=/host= would spoof request.ip (rack-attack
+  # throttles, audit ip_address) and base_url
+  Rack::Request.forwarded_priority = [:x_forwarded]
+end

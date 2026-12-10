@@ -1,0 +1,39 @@
+# frozen_string_literal: true
+
+# ExecStartPre gate on the puma unit, a failing check aborts the start
+namespace :deploy do
+  desc 'Pre-flight production checks: settings placeholders, secrets, DB/Redis connectivity, SMTP, partitions, assets'
+  task :check do
+    if ENV['SKIP_DEPLOY_CHECKS'] == '1'
+      puts '→ SKIP_DEPLOY_CHECKS=1 set; skipping all deploy:check guards'
+      next
+    end
+
+    require_relative '../../example'
+    require_relative '../deploy_check'
+
+    failures = []
+    run_check = lambda do |name, &block|
+      block.call
+      puts "→ #{name}... OK"
+    rescue StandardError => e
+      puts "✗ #{name}: #{e.message}"
+      failures << [name, e.message]
+    end
+
+    run_check.call('settings.placeholders') { Deploy::Check.settings_placeholders! }
+    run_check.call('secrets')               { Deploy::Check.secrets! }
+    run_check.call('database.web')          { Deploy::Check.database_url!(ExampleConfig.database.url) }
+    run_check.call('database.app')          { Deploy::Check.database_url!(ExampleConfig.database.app_url) }
+    run_check.call('redis')                 { Deploy::Check.redis! }
+    run_check.call('mail.smtp')             { Deploy::Check.mail_smtp! }
+    run_check.call('audit.partitions')      { Deploy::Check.audit_partitions! }
+    run_check.call('assets.tailwind')       { Deploy::Check.assets_tailwind! }
+
+    next if failures.empty?
+
+    warn "\n#{failures.length} check(s) failed:"
+    failures.each_with_index { |(n, m), i| warn "  #{i + 1}. #{n} — #{m}" }
+    exit 1
+  end
+end

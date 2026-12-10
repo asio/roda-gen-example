@@ -1,0 +1,44 @@
+# frozen_string_literal: true
+
+# Actions only enqueue, lib/daemon/gdpr_worker.rb does the audit-log redaction the web role can't
+class Example
+  hash_branch('account', 'gdpr') do |r|
+    rodauth.require_password_authentication
+
+    r.get { view('gdpr/index') }
+
+    r.post('export') do
+      log_audit(action: 'user.data.export', actor_type: :user, actor_id: current_account.id)
+      GdprRequest.enqueue(current_account.id, :export)
+      flash[:notice] = t('gdpr.export.queued')
+      r.redirect '/account/gdpr'
+    end
+
+    r.post('erase') do
+      r.redirect '/account/gdpr' unless r.params['confirm'] == '1'
+
+      # password_grace_period waives require_password_authentication for ten
+      # minutes after any password entry, erasure re-checks at the submit itself
+      rodauth.account_from_session
+      unless rodauth.password_match?(r.params['password'].to_s)
+        log_audit(action: 'user.data.erase', actor_type: :user, actor_id: current_account.id,
+                  status: :failure, payload: { reason: 'invalid_password' })
+        flash[:error] = t('gdpr.erase.wrong_password')
+        r.redirect '/account/gdpr'
+      end
+
+      account = current_account
+      log_audit(action: 'user.data.erase', actor_type: :user, actor_id: account.id)
+      account.update(status_id: 3)
+      GdprRequest.enqueue(account.id, :erase)
+      # Every device, not just this one — the worker's purge is only the backstop
+      rodauth.remove_all_active_sessions
+      rodauth.clear_session
+      r.redirect '/data-erased'
+    end
+  end
+
+  hash_branch('data-erased') do |r|
+    r.get { view('gdpr/erased') }
+  end
+end

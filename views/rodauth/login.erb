@@ -1,0 +1,6 @@
+<%# login_form_footer also renders the hidden webauthn-autofill form, the browser
+    offers passkeys through the email field's autofill dropdown -%>
+<div class="max-w-md mx-auto space-y-4">
+  <%== rodauth.render('login-form') %>
+  <%== rodauth.login_form_footer %>
+</div>
